@@ -1,3 +1,15 @@
+# Génération des SBOM (CycloneDX) d'un dépôt à images Docker, publiées sur la release.
+#
+# - Un SBOM par image : construite depuis son Dockerfile (ou image externe d'un compose),
+#   analysée par syft ; repli sur l'analyse du dossier si la construction échoue.
+# - SBOM « propres » : sans composants de type fichier (97 % du volume, inutiles pour les
+#   vulnérabilités), nom et version renseignés (service, tag de la release), JSON vérifié ;
+#   un SBOM vide (0 paquet) ou invalide n'est jamais publié : il figure dans le rapport.
+# - Noms uniques : <catégorie>__<service>.cdx.json (stables d'une release à l'autre).
+# - Release publiée : anciens assets SBOM remplacés, puis chaque SBOM attaché à la release,
+#   avec le rapport de construction et une archive de l'ensemble. Push : artefact (90 jours).
+#
+# SBOM Sentinel : source `release_asset`, `release_asset_name: "*.cdx.json"`.
 
 name: Generate SBOM
 
@@ -9,11 +21,24 @@ on:
     types: [published]
 
 permissions:
-  contents: write
+  contents: write  # assets de release
+
+concurrency:
+  group: sbom-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+env:
+  SYFT_VERSION: v1.42.3
+  SYFT_CHECK_FOR_APP_UPDATE: "false"
+  # Pas de composants « file » dans le SBOM (seulement les paquets).
+  SYFT_FILE_METADATA_SELECTION: none
+  # Version inscrite dans les SBOM : tag de la release, sinon commit.
+  SBOM_VERSION: ${{ github.event.release.tag_name || github.sha }}
 
 jobs:
   sbom:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -21,393 +46,238 @@ jobs:
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@v0
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-yaml jq
-
-      - name: Prepare output
-        run: mkdir -p sbom/{challenges,tools,web_server,other,repository}
+          sudo apt-get install -y python3-yaml
 
       - name: Inventory Docker artifacts
-        shell: bash
+        shell: python3 {0}
         run: |
-          python3 <<'PY'
-          import os
-          import glob
-          import json
+          import glob, json, os
           import yaml
-
-          artifacts = {}
-          root = os.getcwd()
 
           def classify(path):
               path = path.replace("\\", "/")
-
-              if path.startswith("ctf-"):
-                  return "challenges"
-
-              if path.startswith("tools/"):
-                  return "tools"
-
-              if path.startswith("web_server/"):
-                  return "web_server"
-
+              for prefix, cat in (("ctf-", "challenges"), ("tools/", "tools"),
+                                  ("web_server/", "web_server")):
+                  if path.startswith(prefix):
+                      return cat
               return "other"
 
-          def add(context, dockerfile, name, category, source):
-              context = os.path.normpath(context)
-              dockerfile = os.path.normpath(dockerfile)
+          artifacts = {}
 
-              key = dockerfile
+          def add(key, **item):
+              artifacts.setdefault(key, {**item, "sources": []})["sources"].append(
+                  item.get("source"))
 
-              if key not in artifacts:
-                  artifacts[key] = {
-                      "name": name,
-                      "category": category,
-                      "context": context,
-                      "dockerfile": dockerfile,
-                      "sources": [],
-                      "image": None
-                  }
-
-              artifacts[key]["sources"].append(source)
-
-          # 1. Dockerfiles referenced by Compose files
-          compose_files = []
-
-          for pattern in (
-              "**/docker-compose.yml",
-              "**/docker-compose.yaml",
-              "**/compose.yml",
-              "**/compose.yaml"
-          ):
-              compose_files.extend(
-                  glob.glob(pattern, recursive=True)
-              )
-
-          for compose_file in sorted(set(compose_files)):
-              if "sbom/" in compose_file:
-                  continue
-
+          compose_files = sorted({f for p in ("**/docker-compose.yml", "**/docker-compose.yaml",
+                                              "**/compose.yml", "**/compose.yaml")
+                                  for f in glob.glob(p, recursive=True)
+                                  if not f.startswith(("sbom/", "dist/"))})
+          for compose_file in compose_files:
               compose_dir = os.path.dirname(compose_file) or "."
-
               try:
                   with open(compose_file, encoding="utf-8") as f:
-                      data = yaml.safe_load(f) or {}
-
-                  for service, config in data.get("services", {}).items():
-
-                      build = config.get("build")
-
-                      if not build:
-                          # Compose service using an existing external image
-                          image = config.get("image")
-
-                          if image:
-                              artifacts[f"image:{compose_file}:{service}"] = {
-                                  "name": f"{compose_file}_{service}",
-                                  "category": classify(compose_file),
-                                  "context": None,
-                                  "dockerfile": None,
-                                  "sources": [compose_file],
-                                  "image": image
-                              }
-                          continue
-
-                      if isinstance(build, str):
-                          context = os.path.normpath(
-                              os.path.join(compose_dir, build)
-                          )
-                          dockerfile = os.path.join(
-                              context, "Dockerfile"
-                          )
-                      else:
-                          context = os.path.normpath(
-                              os.path.join(
-                                  compose_dir,
-                                  build.get("context", ".")
-                              )
-                          )
-
-                          dockerfile = os.path.normpath(
-                              os.path.join(
-                                  context,
-                                  build.get("dockerfile", "Dockerfile")
-                              )
-                          )
-
-                      name = f"{compose_file}_{service}"
-
-                      add(
-                          context,
-                          dockerfile,
-                          name,
-                          classify(compose_file),
-                          f"{compose_file}:{service}"
-                      )
-
-              except Exception as e:
-                  print(f"WARNING: {compose_file}: {e}")
-
-          # 2. Discover all Dockerfiles, including those not in Compose
-          for dockerfile in glob.glob(
-              "**/Dockerfile*", recursive=True
-          ):
-              if dockerfile.startswith("sbom/"):
+                      services = (yaml.safe_load(f) or {}).get("services") or {}
+              except Exception as e:  # compose illisible : signalé, on continue
+                  print(f"::warning file={compose_file}::{e}")
                   continue
-
-              if not os.path.isfile(dockerfile):
-                  continue
-
-              # Do not duplicate Compose build definitions
-              if dockerfile in artifacts:
-                  continue
-
-              context = os.path.dirname(dockerfile) or "."
-              category = classify(dockerfile)
-
-              name = dockerfile.replace("/", "_")
-
-              add(
-                  context,
-                  dockerfile,
-                  name,
-                  category,
-                  "discovered"
-              )
-
-          result = list(artifacts.values())
-
-          with open("sbom/inventory.json", "w") as f:
-              json.dump(result, f, indent=2)
-
-          print(f"Found {len(result)} artifacts")
-
-          for item in result:
-              print(
-                  f"[{item['category']}] "
-                  f"{item['name']}"
-              )
-          PY
-          
-      - name: Generate repository SBOM
-        continue-on-error: true
-        run: |
-          syft scan dir:. \
-            --exclude './sbom/**' \
-            -o cyclonedx-json=sbom/repository/repository.cdx.json \
-            || echo "WARNING: Repository SBOM generation failed"
-
-      - name: Build and scan artifacts
-        shell: bash
-        run: |
-          python3 <<'PY'          
-          import os
-          import json
-          import subprocess
-          import re
-          
-          with open("sbom/inventory.json") as f:
-              inventory = json.load(f)
-          
-          report = []
-          
-          def safe_name(name):
-              return re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
-          
-          for item in inventory:
-              name = item["name"]
-              category = item["category"]
-              image = item.get("image")
-              context = item.get("context")
-              dockerfile = item.get("dockerfile")
-          
-              output_dir = os.path.join(
-                  "sbom", category, safe_name(name)
-              )
-              os.makedirs(output_dir, exist_ok=True)
-          
-              image_sbom = os.path.join(
-                  output_dir, "image.cdx.json"
-              )
-          
-              fallback_sbom = os.path.join(
-                  output_dir, "filesystem.cdx.json"
-              )
-          
-              result = {
-                  "name": name,
-                  "category": category,
-                  "context": context,
-                  "dockerfile": dockerfile,
-                  "image": image,
-                  "status": "unknown",
-                  "scan_type": None,
-                  "error": None,
-                  "sbom": None
-              }
-          
-              tag = "sbom-" + safe_name(name).lower()
-          
-              try:
-                  # External image: scan directly
-                  if image:
-                      scan_target = image
-                      scan_type = "image"
-          
+              for service, config in services.items():
+                  config = config or {}
+                  name = f"{os.path.dirname(compose_file) or 'root'}/{service}"
+                  build = config.get("build")
+                  if not build:
+                      if config.get("image"):  # image externe : analysée telle quelle
+                          add(f"image:{compose_file}:{service}", name=name,
+                              category=classify(compose_file), context=None,
+                              dockerfile=None, image=config["image"],
+                              source=f"{compose_file}:{service}")
+                      continue
+                  if isinstance(build, str):
+                      context, dockerfile = build, "Dockerfile"
                   else:
-                      if not os.path.isfile(dockerfile):
-                          raise Exception(
-                              f"Dockerfile not found: {dockerfile}"
-                          )
-          
-                      # Try to build the actual image
-                      build_cmd = [
-                          "docker", "build",
-                          "--tag", tag,
-                          "--file", dockerfile,
-                          context
-                      ]
-          
-                      print(f"\nBUILD: {name}")
-          
+                      context = build.get("context", ".")
+                      dockerfile = build.get("dockerfile", "Dockerfile")
+                  context = os.path.normpath(os.path.join(compose_dir, context))
+                  dockerfile = os.path.normpath(os.path.join(context, dockerfile))
+                  add(dockerfile, name=name, category=classify(compose_file),
+                      context=context, dockerfile=dockerfile, image=None,
+                      source=f"{compose_file}:{service}")
+
+          # Dockerfiles hors compose.
+          for dockerfile in sorted(glob.glob("**/Dockerfile*", recursive=True)):
+              dockerfile = os.path.normpath(dockerfile)
+              if dockerfile.startswith(("sbom/", "dist/")) or not os.path.isfile(dockerfile) \
+                      or dockerfile in artifacts:
+                  continue
+              context = os.path.dirname(dockerfile) or "."
+              add(dockerfile, name=dockerfile.replace(os.sep, "/"),
+                  category=classify(dockerfile), context=context, dockerfile=dockerfile,
+                  image=None, source="discovered")
+
+          os.makedirs("sbom", exist_ok=True)
+          with open("sbom/inventory.json", "w", encoding="utf-8") as f:
+              json.dump(list(artifacts.values()), f, indent=2)
+          print(f"{len(artifacts)} artefacts")
+          for item in artifacts.values():
+              print(f"[{item['category']}] {item['name']}")
+
+      - name: Build and scan
+        shell: python3 {0}
+        run: |
+          import json, os, re, subprocess
+
+          VERSION = os.environ["SBOM_VERSION"]
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          OUT = "dist"
+          os.makedirs(OUT, exist_ok=True)
+
+          def safe(name):
+              return re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_.")
+
+          def tail(text, n=15):
+              return "\n".join((text or "").strip().splitlines()[-n:])
+
+          def cause(text):
+              """Dernière ligne non vide d'une erreur (la cause, après le code de sortie)."""
+              lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+              return lines[-1][:160] if lines else ""
+
+          def check_sbom(path):
+              """Nombre de paquets d'un SBOM CycloneDX valide, sinon exception."""
+              if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                  raise ValueError("SBOM vide")
+              with open(path, encoding="utf-8") as f:
+                  doc = json.load(f)
+              if doc.get("bomFormat") != "CycloneDX":
+                  raise ValueError("pas un SBOM CycloneDX")
+              n = sum(1 for c in doc.get("components") or [] if c.get("type") != "file")
+              if n == 0:
+                  raise ValueError("aucun paquet détecté")
+              return n
+
+          def syft(target, out, source_name, *extra):
+              tmp = out + ".tmp"
+              if os.path.exists(tmp):
+                  os.remove(tmp)
+              proc = subprocess.run(
+                  ["syft", "scan", target, "--source-name", source_name,
+                   "--source-version", VERSION, *extra, "-o", f"cyclonedx-json={tmp}"],
+                  capture_output=True, text=True, timeout=900)
+              try:
+                  if proc.returncode != 0:
+                      raise RuntimeError(f"syft code {proc.returncode} : {tail(proc.stderr, 5)}")
+                  packages = check_sbom(tmp)
+                  os.replace(tmp, out)  # publié seulement s'il est valide et non vide
+                  return packages
+              finally:
+                  if os.path.exists(tmp):
+                      os.remove(tmp)
+
+          with open("sbom/inventory.json", encoding="utf-8") as f:
+              inventory = json.load(f)
+
+          # Dépôt entier : dépendances déclarées (npm, pip, go…), outils, actions.
+          report = []
+          repo_out = f"{OUT}/repository.cdx.json"
+          try:
+              n = syft("dir:.", repo_out, REPO, "--exclude", "./dist/**",
+                       "--exclude", "./.git/**", "--exclude", "./sbom/**")
+              report.append({"name": "repository", "status": "success", "scan_type": "dir",
+                             "packages": n, "sbom": os.path.basename(repo_out)})
+          except Exception as e:
+              report.append({"name": "repository", "status": "failed", "error": str(e)})
+
+          used = set()
+          for item in inventory:
+              name, category = item["name"], item["category"]
+              base = f"{category}__{safe(name)}"
+              out_name = f"{base}.cdx.json"
+              i = 2
+              while out_name in used:  # noms d'assets uniques
+                  out_name = f"{base}_{i}.cdx.json"
+                  i += 1
+              used.add(out_name)
+              out = f"{OUT}/{out_name}"
+              result = {"name": name, "category": category, "dockerfile": item["dockerfile"],
+                        "image": item["image"], "sources": item["sources"], "status": "failed",
+                        "scan_type": None, "packages": 0, "error": None, "sbom": None}
+              tag = "sbom-build:" + safe(name).lower()[:100]
+              target = item["image"]
+              try:
+                  if target is None:
+                      print(f"::group::build {name}")
                       build = subprocess.run(
-                          build_cmd,
-                          timeout=1200
-                      )
-          
-                      if build.returncode == 0:
-                          scan_target = tag
-                          scan_type = "image"
-          
-                      else:
-                          raise Exception(
-                              f"Docker build exit code {build.returncode}"
-                          )
-          
-                  # Scan the image
-                  print(f"SCAN IMAGE: {name}")
-          
-                  scan = subprocess.run(
-                      [
-                          "syft", "scan", scan_target,
-                          "-o",
-                          f"cyclonedx-json={image_sbom}"
-                      ],
-                      timeout=300
-                  )
-          
-                  if scan.returncode != 0:
-                      raise Exception(
-                          f"Syft image scan exit code {scan.returncode}"
-                      )
-          
-                  result["status"] = "success"
-                  result["scan_type"] = scan_type
-                  result["sbom"] = image_sbom
-          
+                          ["docker", "build", "--tag", tag, "--file", item["dockerfile"],
+                           item["context"]], capture_output=True, text=True, timeout=1800)
+                      print(build.stdout[-20000:], build.stderr[-20000:])
+                      print("::endgroup::")
+                      if build.returncode != 0:
+                          raise RuntimeError(f"docker build code {build.returncode} :\n"
+                                             f"{tail(build.stderr)}")
+                      target = tag
+                  result["packages"] = syft(target, out, f"{category}/{name}")
+                  result.update(status="success", scan_type="image", sbom=out_name)
               except Exception as e:
                   result["error"] = str(e)
-                  print(f"WARNING: {name}: {e}")
-          
-                  # FALLBACK: scan the source/build context
-                  if context and os.path.isdir(context):
-                      print(f"FALLBACK FILESYSTEM SCAN: {name}")
-          
-                      try:
-                          scan = subprocess.run(
-                              [
-                                  "syft", "scan",
-                                  f"dir:{context}",
-                                  "-o",
-                                  f"cyclonedx-json={fallback_sbom}"
-                              ],
-                              timeout=300
-                          )
-          
-                          if scan.returncode == 0:
-                              result["status"] = "partial"
-                              result["scan_type"] = "filesystem"
-                              result["sbom"] = fallback_sbom
-          
-                          else:
-                              result["status"] = "failed"
-                              result["fallback_error"] = (
-                                  f"Syft filesystem exit code "
-                                  f"{scan.returncode}"
-                              )
-          
-                      except Exception as fallback_error:
-                          result["status"] = "failed"
-                          result["fallback_error"] = str(
-                              fallback_error
-                          )
-          
-                  else:
-                      result["status"] = "failed"
-          
+                  print(f"::warning title=SBOM {name}::{cause(str(e))}")
+                  if item["context"] and os.path.isdir(item["context"]):
+                      try:  # repli : dossier de construction (dépendances déclarées)
+                          result["packages"] = syft(f"dir:{item['context']}", out,
+                                                    f"{category}/{name}")
+                          result.update(status="partial", scan_type="filesystem",
+                                        sbom=out_name)
+                      except Exception as e2:
+                          result["fallback_error"] = str(e2)
               finally:
-                  if not image:
-                      subprocess.run(
-                          ["docker", "image", "rm", tag],
-                          stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL
-                      )
-          
+                  if item["image"] is None:
+                      subprocess.run(["docker", "image", "rm", "-f", tag],
+                                     capture_output=True)
               report.append(result)
-          
-              print(
-                  f"RESULT: {name} -> "
-                  f"{result['status']} "
-                  f"({result['scan_type']})"
-              )
-          
-          with open("sbom/build-report.json", "w") as f:
-              json.dump(report, f, indent=2)
-          
-          successful = sum(
-              x["status"] == "success"
-              for x in report
-          )
-          
-          partial = sum(
-              x["status"] == "partial"
-              for x in report
-          )
-          
-          failed = sum(
-              x["status"] == "failed"
-              for x in report
-          )
-          
-          print("\n========== SUMMARY ==========")
-          print(f"Full SBOMs : {successful}")
-          print(f"Partial SBOMs: {partial}")
-          print(f"Failed     : {failed}")
-          print(f"Total      : {len(report)}")
-          PY
+              print(f"RESULT {name}: {result['status']} ({result['scan_type']}, "
+                    f"{result['packages']} paquets)")
 
-      - name: Upload SBOM artifacts
+          with open(f"{OUT}/build-report.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2, ensure_ascii=False)
+
+          # Résumé dans l'onglet de l'exécution.
+          icons = {"success": "✅", "partial": "⚠️", "failed": "❌"}
+          lines = ["| | Livrable | Analyse | Paquets | SBOM / erreur |", "|---|---|---|---|---|"]
+          for r in report:
+              detail = r.get("sbom") or cause(r.get("fallback_error") or r.get("error"))
+              lines.append(f"| {icons.get(r['status'], '')} | {r['name']} | "
+                           f"{r.get('scan_type') or '—'} | {r.get('packages', 0)} | {detail} |")
+          counts = {s: sum(r["status"] == s for r in report) for s in icons}
+          summary = (f"## SBOM {VERSION}\n\n{counts['success']} complets, {counts['partial']} "
+                     f"partiels (dossier, construction en échec), {counts['failed']} absents\n\n"
+                     + "\n".join(lines) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary)
+          print(summary)
+
+      - name: Upload SBOM artifact
         uses: actions/upload-artifact@v4
         with:
           name: sbom-${{ github.sha }}
-          path: sbom/
+          path: dist/
           if-no-files-found: warn
           retention-days: 90
 
-      - name: Upload SBOMs to Release
+      - name: Attach SBOMs to the release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          find sbom -type f \
-            \( -name '*.cdx.json' -o \
-               -name 'inventory.json' -o \
-               -name 'build-report.json' \) \
-            -print0 |
-          xargs -0 -r gh release upload \
-            "${{ github.event.release.tag_name }}" \
-            --clobber
-
+          set -euo pipefail
+          # Anciens assets SBOM (relance, ou noms aplatis des versions précédentes).
+          gh release view "$TAG" --json assets --jq '.assets[].name' |
+            grep -E '\.cdx\.json$|^sbom-.*\.zip$|^(inventory|build-report)\.json$' |
+            while read -r asset; do gh release delete-asset "$TAG" "$asset" --yes; done || true
+          (cd dist && zip -q "../sbom-${TAG}.zip" ./*.json)
+          gh release upload "$TAG" dist/*.cdx.json dist/build-report.json "sbom-${TAG}.zip" --clobber
+          echo "$(ls dist/*.cdx.json | wc -l) SBOM attachés à la release $TAG"
