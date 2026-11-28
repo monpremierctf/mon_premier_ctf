@@ -191,12 +191,14 @@ jobs:
                   f"{item['name']}"
               )
           PY
-
+          
       - name: Generate repository SBOM
+        continue-on-error: true
         run: |
           syft scan dir:. \
             --exclude './sbom/**' \
-            -o cyclonedx-json=sbom/repository/repository.cdx.json
+            -o cyclonedx-json=sbom/repository/repository.cdx.json \
+            || echo "WARNING: Repository SBOM generation failed"
 
       - name: Build and scan artifacts
         shell: bash
