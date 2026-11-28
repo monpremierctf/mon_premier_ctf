@@ -1,21 +1,411 @@
+
 name: Generate SBOM
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [master, main]
   release:
     types: [published]
+
+permissions:
+  contents: write
 
 jobs:
   sbom:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: anchore/sbom-action@v0
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml jq
+
+      - name: Prepare output
+        run: mkdir -p sbom/{challenges,tools,web_server,other,repository}
+
+      - name: Inventory Docker artifacts
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import glob
+          import json
+          import yaml
+
+          artifacts = {}
+          root = os.getcwd()
+
+          def classify(path):
+              path = path.replace("\\", "/")
+
+              if path.startswith("ctf-"):
+                  return "challenges"
+
+              if path.startswith("tools/"):
+                  return "tools"
+
+              if path.startswith("web_server/"):
+                  return "web_server"
+
+              return "other"
+
+          def add(context, dockerfile, name, category, source):
+              context = os.path.normpath(context)
+              dockerfile = os.path.normpath(dockerfile)
+
+              key = dockerfile
+
+              if key not in artifacts:
+                  artifacts[key] = {
+                      "name": name,
+                      "category": category,
+                      "context": context,
+                      "dockerfile": dockerfile,
+                      "sources": [],
+                      "image": None
+                  }
+
+              artifacts[key]["sources"].append(source)
+
+          # 1. Dockerfiles referenced by Compose files
+          compose_files = []
+
+          for pattern in (
+              "**/docker-compose.yml",
+              "**/docker-compose.yaml",
+              "**/compose.yml",
+              "**/compose.yaml"
+          ):
+              compose_files.extend(
+                  glob.glob(pattern, recursive=True)
+              )
+
+          for compose_file in sorted(set(compose_files)):
+              if "sbom/" in compose_file:
+                  continue
+
+              compose_dir = os.path.dirname(compose_file) or "."
+
+              try:
+                  with open(compose_file, encoding="utf-8") as f:
+                      data = yaml.safe_load(f) or {}
+
+                  for service, config in data.get("services", {}).items():
+
+                      build = config.get("build")
+
+                      if not build:
+                          # Compose service using an existing external image
+                          image = config.get("image")
+
+                          if image:
+                              artifacts[f"image:{compose_file}:{service}"] = {
+                                  "name": f"{compose_file}_{service}",
+                                  "category": classify(compose_file),
+                                  "context": None,
+                                  "dockerfile": None,
+                                  "sources": [compose_file],
+                                  "image": image
+                              }
+                          continue
+
+                      if isinstance(build, str):
+                          context = os.path.normpath(
+                              os.path.join(compose_dir, build)
+                          )
+                          dockerfile = os.path.join(
+                              context, "Dockerfile"
+                          )
+                      else:
+                          context = os.path.normpath(
+                              os.path.join(
+                                  compose_dir,
+                                  build.get("context", ".")
+                              )
+                          )
+
+                          dockerfile = os.path.normpath(
+                              os.path.join(
+                                  context,
+                                  build.get("dockerfile", "Dockerfile")
+                              )
+                          )
+
+                      name = f"{compose_file}_{service}"
+
+                      add(
+                          context,
+                          dockerfile,
+                          name,
+                          classify(compose_file),
+                          f"{compose_file}:{service}"
+                      )
+
+              except Exception as e:
+                  print(f"WARNING: {compose_file}: {e}")
+
+          # 2. Discover all Dockerfiles, including those not in Compose
+          for dockerfile in glob.glob(
+              "**/Dockerfile*", recursive=True
+          ):
+              if dockerfile.startswith("sbom/"):
+                  continue
+
+              if not os.path.isfile(dockerfile):
+                  continue
+
+              # Do not duplicate Compose build definitions
+              if dockerfile in artifacts:
+                  continue
+
+              context = os.path.dirname(dockerfile) or "."
+              category = classify(dockerfile)
+
+              name = dockerfile.replace("/", "_")
+
+              add(
+                  context,
+                  dockerfile,
+                  name,
+                  category,
+                  "discovered"
+              )
+
+          result = list(artifacts.values())
+
+          with open("sbom/inventory.json", "w") as f:
+              json.dump(result, f, indent=2)
+
+          print(f"Found {len(result)} artifacts")
+
+          for item in result:
+              print(
+                  f"[{item['category']}] "
+                  f"{item['name']}"
+              )
+          PY
+
+      - name: Generate repository SBOM
+        run: |
+          syft scan dir:. \
+            --exclude './sbom/**' \
+            -o cyclonedx-json=sbom/repository/repository.cdx.json
+
+      - name: Build and scan artifacts
+        shell: bash
+        run: |
+          python3 <<'PY'          
+          import os
+          import json
+          import subprocess
+          import re
+          
+          with open("sbom/inventory.json") as f:
+              inventory = json.load(f)
+          
+          report = []
+          
+          def safe_name(name):
+              return re.sub(r"[^a-zA-Z0-9_.-]", "_", name)
+          
+          for item in inventory:
+              name = item["name"]
+              category = item["category"]
+              image = item.get("image")
+              context = item.get("context")
+              dockerfile = item.get("dockerfile")
+          
+              output_dir = os.path.join(
+                  "sbom", category, safe_name(name)
+              )
+              os.makedirs(output_dir, exist_ok=True)
+          
+              image_sbom = os.path.join(
+                  output_dir, "image.cdx.json"
+              )
+          
+              fallback_sbom = os.path.join(
+                  output_dir, "filesystem.cdx.json"
+              )
+          
+              result = {
+                  "name": name,
+                  "category": category,
+                  "context": context,
+                  "dockerfile": dockerfile,
+                  "image": image,
+                  "status": "unknown",
+                  "scan_type": None,
+                  "error": None,
+                  "sbom": None
+              }
+          
+              tag = "sbom-" + safe_name(name).lower()
+          
+              try:
+                  # External image: scan directly
+                  if image:
+                      scan_target = image
+                      scan_type = "image"
+          
+                  else:
+                      if not os.path.isfile(dockerfile):
+                          raise Exception(
+                              f"Dockerfile not found: {dockerfile}"
+                          )
+          
+                      # Try to build the actual image
+                      build_cmd = [
+                          "docker", "build",
+                          "--tag", tag,
+                          "--file", dockerfile,
+                          context
+                      ]
+          
+                      print(f"\nBUILD: {name}")
+          
+                      build = subprocess.run(
+                          build_cmd,
+                          timeout=1200
+                      )
+          
+                      if build.returncode == 0:
+                          scan_target = tag
+                          scan_type = "image"
+          
+                      else:
+                          raise Exception(
+                              f"Docker build exit code {build.returncode}"
+                          )
+          
+                  # Scan the image
+                  print(f"SCAN IMAGE: {name}")
+          
+                  scan = subprocess.run(
+                      [
+                          "syft", "scan", scan_target,
+                          "-o",
+                          f"cyclonedx-json={image_sbom}"
+                      ],
+                      timeout=300
+                  )
+          
+                  if scan.returncode != 0:
+                      raise Exception(
+                          f"Syft image scan exit code {scan.returncode}"
+                      )
+          
+                  result["status"] = "success"
+                  result["scan_type"] = scan_type
+                  result["sbom"] = image_sbom
+          
+              except Exception as e:
+                  result["error"] = str(e)
+                  print(f"WARNING: {name}: {e}")
+          
+                  # FALLBACK: scan the source/build context
+                  if context and os.path.isdir(context):
+                      print(f"FALLBACK FILESYSTEM SCAN: {name}")
+          
+                      try:
+                          scan = subprocess.run(
+                              [
+                                  "syft", "scan",
+                                  f"dir:{context}",
+                                  "-o",
+                                  f"cyclonedx-json={fallback_sbom}"
+                              ],
+                              timeout=300
+                          )
+          
+                          if scan.returncode == 0:
+                              result["status"] = "partial"
+                              result["scan_type"] = "filesystem"
+                              result["sbom"] = fallback_sbom
+          
+                          else:
+                              result["status"] = "failed"
+                              result["fallback_error"] = (
+                                  f"Syft filesystem exit code "
+                                  f"{scan.returncode}"
+                              )
+          
+                      except Exception as fallback_error:
+                          result["status"] = "failed"
+                          result["fallback_error"] = str(
+                              fallback_error
+                          )
+          
+                  else:
+                      result["status"] = "failed"
+          
+              finally:
+                  if not image:
+                      subprocess.run(
+                          ["docker", "image", "rm", tag],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL
+                      )
+          
+              report.append(result)
+          
+              print(
+                  f"RESULT: {name} -> "
+                  f"{result['status']} "
+                  f"({result['scan_type']})"
+              )
+          
+          with open("sbom/build-report.json", "w") as f:
+              json.dump(report, f, indent=2)
+          
+          successful = sum(
+              x["status"] == "success"
+              for x in report
+          )
+          
+          partial = sum(
+              x["status"] == "partial"
+              for x in report
+          )
+          
+          failed = sum(
+              x["status"] == "failed"
+              for x in report
+          )
+          
+          print("\n========== SUMMARY ==========")
+          print(f"Full SBOMs : {successful}")
+          print(f"Partial SBOMs: {partial}")
+          print(f"Failed     : {failed}")
+          print(f"Total      : {len(report)}")
+          PY
+
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@v4
         with:
-          path: .
-          format: cyclonedx-json
+          name: sbom-${{ github.sha }}
+          path: sbom/
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Upload SBOMs to Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          find sbom -type f \
+            \( -name '*.cdx.json' -o \
+               -name 'inventory.json' -o \
+               -name 'build-report.json' \) \
+            -print0 |
+          xargs -0 -r gh release upload \
+            "${{ github.event.release.tag_name }}" \
+            --clobber
+
